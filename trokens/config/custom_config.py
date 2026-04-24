@@ -30,6 +30,8 @@ def add_custom_config(cfg):
     cfg.FEW_SHOT.TRAIN_OG_EPISODES = False
     cfg.FEW_SHOT.CLASS_LOSS_LAMBDA = 1.0
     cfg.FEW_SHOT.Q2S_LOSS_LAMBDA = 1.0
+    # Point-to-text hard routing config. TOP_M and TAU are deprecated and kept
+    # only for backward-compatible configs.
     cfg.FEW_SHOT.TEXT_CLUSTER = CfgNode()
     cfg.FEW_SHOT.TEXT_CLUSTER.ENABLE = False
     cfg.FEW_SHOT.TEXT_CLUSTER.TOP_M = 3

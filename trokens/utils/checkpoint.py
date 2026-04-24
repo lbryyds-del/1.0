@@ -24,6 +24,11 @@ _CHECKPOINT_EXCLUDE_PREFIXES = (
 )
 
 
+def _is_expected_missing_checkpoint_key(key):
+    """Return True for model weights intentionally omitted from checkpoints."""
+    return key.startswith(_CHECKPOINT_EXCLUDE_PREFIXES)
+
+
 def _filter_checkpoint_state_dict(state_dict):
     """Drop frozen external backbones that are reloaded from their source weights."""
     return OrderedDict(
@@ -323,7 +328,12 @@ def load_checkpoint(
                         )
                     )
         diff = set(ms.state_dict()) - set(state_dict)
-        diff = {d for d in diff if "num_batches_tracked" not in d}
+        diff = {
+            d
+            for d in diff
+            if "num_batches_tracked" not in d
+            and not _is_expected_missing_checkpoint_key(d)
+        }
         if len(diff) > 0:
             logger.warn("Not loaded {}".format(diff))
         ms.load_state_dict(state_dict, strict=False)
@@ -390,6 +400,8 @@ def load_checkpoint(
             # Log weights that are not loaded with the pre-trained weights.
             if not_load_layers:
                 for k in not_load_layers:
+                    if _is_expected_missing_checkpoint_key(k):
+                        continue
                     logger.info("Network weights {} not loaded.".format(k))
             # Load pre-trained weights.
             ms.load_state_dict(pre_train_dict_match, strict=False)

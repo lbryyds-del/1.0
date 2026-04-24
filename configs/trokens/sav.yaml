@@ -13,8 +13,11 @@ FEW_SHOT:
   DIST_NORM: none
   TRAIN_OG_EPISODES: False
   TEXT_CLUSTER:
+    # Point-to-text hard routing switch for support patch trajectories.
     ENABLE:   True
+    # Deprecated: kept only for backward-compatible launch overrides.
     TOP_M: 3
+    # Deprecated: kept only for backward-compatible launch overrides.
     TAU: 0.07
     PROMPT_BANK_PATH: data/sav/clip_label_prompt_bank.json
 

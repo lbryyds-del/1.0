@@ -641,6 +641,14 @@ class Pointformer(nn.Module):
         )
         return F.normalize(cluster_repr, dim=-1), cluster_ids, cluster_inverse, cluster_point_counts
 
+    def _average_point_trajectories(self, point_features, point_mask):
+        """Average each point trajectory over valid frames in the text-aligned space."""
+        point_weights = point_mask.float()
+        point_feature_sum = (point_features * point_weights.unsqueeze(-1)).sum(dim=0)
+        point_weight_sum = point_weights.sum(dim=0)
+        point_repr = point_feature_sum / point_weight_sum.clamp_min(1.0).unsqueeze(-1)
+        return F.normalize(point_repr, dim=-1)
+
     def _repeat_selected_points(self, branch_feature, branch_mask, point_weights):
         """Pad a selected branch back to the configured point count using repeated valid points."""
         points_to_sample = self.cfg.POINT_INFO.NUM_POINTS_TO_SAMPLE
@@ -675,7 +683,7 @@ class Pointformer(nn.Module):
         metadata,
         hod_motion_feat=None,
     ):
-        """Build support-only label-conditioned branches for q2s few-shot matching."""
+        """Build support-only label-conditioned branches via point-to-text hard routing."""
         support_mask = metadata['support_mask'].bool()
         episode_positive_labels = metadata['episode_positive_labels'].bool()
         base_pt_mask = (
@@ -683,7 +691,6 @@ class Pointformer(nn.Module):
             if self.cfg.POINT_INFO.USE_PT_QUERY_MASK
             else metadata['pred_visibility']
         ).bool()
-        obj_ids = metadata['obj_ids'].long()
         point_indices = metadata['point_indices'].long()
         episode_class_ids = metadata['episode_class_ids'].long()
 
@@ -702,25 +709,22 @@ class Pointformer(nn.Module):
 
             sample_mask = base_pt_mask[sample_idx]
             valid_points = sample_mask.any(dim=0)
-            unique_points = self._first_occurrence_mask(
-                point_indices[sample_idx], valid_points
-            )
-            present_points = valid_points & unique_points
-            sample_obj_ids = obj_ids[sample_idx]
-            present_clusters = torch.unique(sample_obj_ids[present_points])
-            if present_clusters.numel() == 0:
+            if not valid_points.any():
                 continue
 
-            present_point_feat = projected_point_feat[sample_idx][:, present_points, :]
-            present_point_mask = sample_mask[:, present_points]
-            present_cluster_ids = sample_obj_ids[present_points]
-            cluster_repr, cluster_ids, cluster_inverse, cluster_point_counts = (
-                self._aggregate_cluster_repr(
-                    present_point_feat,
-                    present_point_mask,
-                    present_cluster_ids,
-                )
+            sample_point_indices = point_indices[sample_idx]
+            unique_points = self._first_occurrence_mask(
+                sample_point_indices, valid_points
             )
+            present_points = valid_points & unique_points
+            if not present_points.any():
+                continue
+
+            point_repr = self._average_point_trajectories(
+                projected_point_feat[sample_idx],
+                sample_mask,
+            )
+            present_point_repr = point_repr[present_points]
 
             sample_episode_class_ids = (
                 episode_class_ids[sample_idx]
@@ -732,65 +736,61 @@ class Pointformer(nn.Module):
                 0,
                 global_class_indices,
             )
-            scores = torch.matmul(text_embeddings, cluster_repr.transpose(0, 1))
-            top_k = min(self.text_cluster_cfg.TOP_M, scores.shape[1])
-            top_scores, top_indices = torch.topk(scores, k=top_k, dim=1)
-            cluster_weights = F.softmax(top_scores / self.text_cluster_cfg.TAU, dim=1)
-            selected_cluster_ids = cluster_ids[top_indices]
+            scores = torch.matmul(present_point_repr, text_embeddings.transpose(0, 1))
+            routed_positive_indices = scores.argmax(dim=1)
+            routed_class_indices = sample_positive_labels.index_select(0, routed_positive_indices)
 
-            selected_point_mask = (
-                sample_obj_ids.view(1, 1, -1) == selected_cluster_ids.unsqueeze(-1)
-            ).any(dim=1)
-            point_group_counts = torch.unique(
-                point_indices[sample_idx],
-                sorted=True,
-                return_inverse=False,
-                return_counts=True,
-            )[1]
-            _, point_group_inverse = torch.unique(
-                point_indices[sample_idx],
+            _, point_group_inverse, point_group_counts = torch.unique(
+                sample_point_indices,
                 sorted=True,
                 return_inverse=True,
-                return_counts=False,
+                return_counts=True,
             )
             present_group_ids = point_group_inverse[present_points]
-            selected_cluster_weights = cluster_weights / cluster_point_counts[top_indices].to(
-                cluster_weights.dtype
-            )
-            weights_per_cluster = cluster_weights.new_zeros(
-                (cluster_weights.shape[0], cluster_ids.shape[0])
-            )
-            weights_per_cluster.scatter_(1, top_indices, selected_cluster_weights)
-            present_point_weights = weights_per_cluster.gather(
-                1,
-                cluster_inverse.unsqueeze(0).expand(weights_per_cluster.shape[0], -1),
-            )
-            group_weights = cluster_weights.new_zeros(
-                (cluster_weights.shape[0], point_group_counts.shape[0])
-            )
-            group_weights.scatter_(
-                1,
-                present_group_ids.unsqueeze(0).expand(cluster_weights.shape[0], -1),
-                present_point_weights,
-            )
-            point_weights = group_weights.gather(
-                1,
-                point_group_inverse.unsqueeze(0).expand(cluster_weights.shape[0], -1),
-            )
-            point_weights = point_weights / point_group_counts[point_group_inverse].unsqueeze(0).to(
-                point_weights.dtype
-            )
+            routed_labels = torch.unique(routed_class_indices, sorted=True)
 
-            branch_mask = sample_mask.unsqueeze(0) & selected_point_mask.unsqueeze(1)
-            valid_branch_mask = branch_mask.reshape(branch_mask.shape[0], -1).any(dim=1)
-            if not valid_branch_mask.any():
+            sample_selected_point_masks = []
+            sample_branch_masks = []
+            sample_point_weights = []
+            sample_branch_class_indices = []
+            for routed_label in routed_labels.tolist():
+                routed_label = int(routed_label)
+                selected_groups = present_group_ids[routed_class_indices == routed_label]
+                if selected_groups.numel() == 0:
+                    continue
+
+                group_selection = torch.zeros(
+                    point_group_counts.shape[0],
+                    device=sample_mask.device,
+                    dtype=torch.bool,
+                )
+                group_selection[selected_groups] = True
+                selected_point_mask = group_selection[point_group_inverse]
+                branch_mask = sample_mask & selected_point_mask.unsqueeze(0)
+                if not branch_mask.any():
+                    continue
+
+                group_weights = projected_point_feat.new_zeros(
+                    point_group_counts.shape[0],
+                    dtype=projected_point_feat.dtype,
+                )
+                group_weights[selected_groups] = 1.0 / float(selected_groups.numel())
+                point_weights = group_weights[point_group_inverse]
+                point_weights = point_weights / point_group_counts[point_group_inverse].to(
+                    point_weights.dtype
+                )
+
+                sample_selected_point_masks.append(selected_point_mask)
+                sample_branch_masks.append(branch_mask)
+                sample_point_weights.append(point_weights)
+                sample_branch_class_indices.append(routed_label)
+
+            if not sample_branch_masks:
                 continue
 
-            sample_positive_labels = sample_positive_labels[valid_branch_mask]
-            selected_point_mask = selected_point_mask[valid_branch_mask]
-            point_weights = point_weights[valid_branch_mask]
-            branch_mask = branch_mask[valid_branch_mask]
-
+            selected_point_mask = torch.stack(sample_selected_point_masks, dim=0)
+            branch_mask = torch.stack(sample_branch_masks, dim=0)
+            point_weights = torch.stack(sample_point_weights, dim=0)
             branch_mask_float = branch_mask.unsqueeze(-1).to(appearance_feat.dtype)
             sample_appearance_feat = appearance_feat[sample_idx].unsqueeze(0)
             branch_feature = sample_appearance_feat * branch_mask_float
@@ -827,7 +827,7 @@ class Pointformer(nn.Module):
                 branch_features.append(repeated_feature)
                 branch_masks.append(repeated_mask.unsqueeze(0))
                 branch_point_weights.append(repeated_weights.unsqueeze(0))
-                branch_class_indices.append(int(sample_positive_labels[branch_idx].item()))
+                branch_class_indices.append(sample_branch_class_indices[branch_idx])
                 branch_sample_indices.append(sample_idx)
 
         if not branch_features:
@@ -1149,7 +1149,6 @@ class Pointformer(nn.Module):
             and projected_point_feat is not None
             and 'support_mask' in metadata
             and 'episode_positive_labels' in metadata
-            and 'obj_ids' in metadata
             and 'point_indices' in metadata
         ):
             few_shot_aux = self._build_support_conditioned_branches(

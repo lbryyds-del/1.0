@@ -26,6 +26,8 @@ def cross_patch_motion_v1_allneighbors(
     point_trajs_gt_coord,
     point_trajs_visibility_mask,
     point_selection_mask=None,
+    point_selection_weights=None,
+    pair_weight_mode="prod",
 ):
     """
     Computes cross-patch motion features for each spatio-temporal tokens.
@@ -77,6 +79,21 @@ def cross_patch_motion_v1_allneighbors(
         neighbor_selection = point_selection_mask.unsqueeze(1).unsqueeze(2)
         distances_relative = distances_relative * center_selection.unsqueeze(-1)
         distances_relative = distances_relative * neighbor_selection.unsqueeze(-1)
+    if point_selection_weights is not None:
+        point_selection_weights = point_selection_weights.to(
+            distances_relative.device
+        ).float()
+        center_weights = point_selection_weights.unsqueeze(2).unsqueeze(3)
+        neighbor_weights = point_selection_weights.unsqueeze(1).unsqueeze(2)
+        if pair_weight_mode == "sqrt_prod":
+            pair_weights = torch.sqrt((center_weights * neighbor_weights).clamp_min(0.0))
+        elif pair_weight_mode == "prod":
+            pair_weights = center_weights * neighbor_weights
+        elif pair_weight_mode == "mean":
+            pair_weights = (center_weights + neighbor_weights) * 0.5
+        else:
+            raise ValueError(f"Unsupported pair_weight_mode: {pair_weight_mode}")
+        distances_relative = distances_relative * pair_weights.unsqueeze(-1)
 
     feature_dim = num_points * 2
     cross_path_motion_fea = distances_relative.reshape(batch_size, num_points,
@@ -115,6 +132,8 @@ class CrossMotionModule(nn.Module):
         point_trajs_gt_coord,
         point_trajs_visibility_mask,
         point_selection_mask=None,
+        point_selection_weights=None,
+        pair_weight_mode="prod",
     ):
         '''
         Args:
@@ -153,6 +172,8 @@ class CrossMotionModule(nn.Module):
             point_trajs_gt_coord,
             point_trajs_visibility_mask,
             point_selection_mask=point_selection_mask,
+            point_selection_weights=point_selection_weights,
+            pair_weight_mode=pair_weight_mode,
         )
         selfmotion_feas = self.ln2(
                     self.fc2(point_trajs_delta_coords_full))

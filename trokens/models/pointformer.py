@@ -649,6 +649,20 @@ class Pointformer(nn.Module):
         point_repr = point_feature_sum / point_weight_sum.clamp_min(1.0).unsqueeze(-1)
         return F.normalize(point_repr, dim=-1)
 
+    def _relative_text_route_weights(self, text_embeddings, point_repr):
+        """Compute per-label relative soft gates over the current video's tracks."""
+        scores = torch.matmul(text_embeddings, point_repr.transpose(0, 1))
+        score_mean = scores.mean(dim=1, keepdim=True)
+        score_std = scores.std(dim=1, keepdim=True, unbiased=False).clamp_min(1e-6)
+        normalized_scores = (scores - score_mean) / score_std
+        alpha = float(getattr(self.text_cluster_cfg, "ALPHA", 2.0))
+        beta = float(getattr(self.text_cluster_cfg, "BETA", 0.5))
+        gate_power = float(getattr(self.text_cluster_cfg, "GATE_POWER", 1.0))
+        route_weights = torch.sigmoid(alpha * (normalized_scores - beta))
+        if gate_power != 1.0:
+            route_weights = route_weights.pow(gate_power)
+        return route_weights
+
     def _repeat_selected_points(self, branch_feature, branch_mask, point_weights):
         """Pad a selected branch back to the configured point count using repeated valid points."""
         points_to_sample = self.cfg.POINT_INFO.NUM_POINTS_TO_SAMPLE
@@ -683,7 +697,7 @@ class Pointformer(nn.Module):
         metadata,
         hod_motion_feat=None,
     ):
-        """Build support-only label-conditioned branches via point-to-text hard routing."""
+        """Build support-only label-conditioned branches via relative soft gating."""
         support_mask = metadata['support_mask'].bool()
         episode_positive_labels = metadata['episode_positive_labels'].bool()
         base_pt_mask = (
@@ -693,6 +707,12 @@ class Pointformer(nn.Module):
         ).bool()
         point_indices = metadata['point_indices'].long()
         episode_class_ids = metadata['episode_class_ids'].long()
+        epsilon = float(getattr(self.text_cluster_cfg, "EPSILON", 0.05))
+        pair_weight_mode = getattr(
+            self.text_cluster_cfg,
+            "PAIR_WEIGHT_MODE",
+            "sqrt_prod",
+        )
 
         branch_features = []
         branch_masks = []
@@ -736,9 +756,11 @@ class Pointformer(nn.Module):
                 0,
                 global_class_indices,
             )
-            scores = torch.matmul(present_point_repr, text_embeddings.transpose(0, 1))
-            routed_positive_indices = scores.argmax(dim=1)
-            routed_class_indices = sample_positive_labels.index_select(0, routed_positive_indices)
+            route_weights = self._relative_text_route_weights(
+                text_embeddings,
+                present_point_repr,
+            )
+            route_weights = route_weights + epsilon
 
             _, point_group_inverse, point_group_counts = torch.unique(
                 sample_point_indices,
@@ -747,58 +769,38 @@ class Pointformer(nn.Module):
                 return_counts=True,
             )
             present_group_ids = point_group_inverse[present_points]
-            routed_labels = torch.unique(routed_class_indices, sorted=True)
+            num_sample_branches = sample_positive_labels.shape[0]
+            group_route_weights = projected_point_feat.new_zeros(
+                (num_sample_branches, point_group_counts.shape[0]),
+                dtype=projected_point_feat.dtype,
+            )
+            group_route_weights[:, present_group_ids] = route_weights
+            slot_route_weights = group_route_weights.gather(
+                1,
+                point_group_inverse.unsqueeze(0).expand(num_sample_branches, -1),
+            )
+            normalized_group_weights = group_route_weights / group_route_weights.sum(
+                dim=1, keepdim=True
+            ).clamp_min(1e-6)
+            point_weights = normalized_group_weights.gather(
+                1,
+                point_group_inverse.unsqueeze(0).expand(num_sample_branches, -1),
+            )
+            point_weights = point_weights / point_group_counts[point_group_inverse].unsqueeze(0).to(
+                point_weights.dtype
+            )
 
-            sample_selected_point_masks = []
-            sample_branch_masks = []
-            sample_point_weights = []
-            sample_branch_class_indices = []
-            for routed_label in routed_labels.tolist():
-                routed_label = int(routed_label)
-                selected_groups = present_group_ids[routed_class_indices == routed_label]
-                if selected_groups.numel() == 0:
-                    continue
-
-                group_selection = torch.zeros(
-                    point_group_counts.shape[0],
-                    device=sample_mask.device,
-                    dtype=torch.bool,
-                )
-                group_selection[selected_groups] = True
-                selected_point_mask = group_selection[point_group_inverse]
-                branch_mask = sample_mask & selected_point_mask.unsqueeze(0)
-                if not branch_mask.any():
-                    continue
-
-                group_weights = projected_point_feat.new_zeros(
-                    point_group_counts.shape[0],
-                    dtype=projected_point_feat.dtype,
-                )
-                group_weights[selected_groups] = 1.0 / float(selected_groups.numel())
-                point_weights = group_weights[point_group_inverse]
-                point_weights = point_weights / point_group_counts[point_group_inverse].to(
-                    point_weights.dtype
-                )
-
-                sample_selected_point_masks.append(selected_point_mask)
-                sample_branch_masks.append(branch_mask)
-                sample_point_weights.append(point_weights)
-                sample_branch_class_indices.append(routed_label)
-
-            if not sample_branch_masks:
-                continue
-
-            selected_point_mask = torch.stack(sample_selected_point_masks, dim=0)
-            branch_mask = torch.stack(sample_branch_masks, dim=0)
-            point_weights = torch.stack(sample_point_weights, dim=0)
+            branch_mask = sample_mask.unsqueeze(0).expand(num_sample_branches, -1, -1)
             branch_mask_float = branch_mask.unsqueeze(-1).to(appearance_feat.dtype)
-            sample_appearance_feat = appearance_feat[sample_idx].unsqueeze(0)
-            branch_feature = sample_appearance_feat * branch_mask_float
+            branch_route_weights = slot_route_weights[:, None, :, None].to(appearance_feat.dtype)
+            sample_appearance_feat = appearance_feat[sample_idx:sample_idx + 1]
+            branch_feature = sample_appearance_feat * branch_mask_float * branch_route_weights
             if hod_motion_feat is not None:
-                sample_hod_motion_feat = hod_motion_feat[sample_idx].unsqueeze(0)
-                branch_feature = branch_feature + sample_hod_motion_feat * branch_mask_float
+                sample_hod_motion_feat = hod_motion_feat[sample_idx:sample_idx + 1]
+                branch_feature = branch_feature + (
+                    sample_hod_motion_feat * branch_mask_float * branch_route_weights
+                )
             if self.cfg.MODEL.MOTION_MODULE.USE_CROSS_MOTION_MODULE:
-                num_sample_branches = branch_mask.shape[0]
                 pred_tracks_batch = metadata['pred_tracks'][sample_idx:sample_idx + 1].repeat(
                     num_sample_branches,
                     1,
@@ -811,7 +813,8 @@ class Pointformer(nn.Module):
                 cross_motion_feat = self.cross_motion_module(
                     pred_tracks_batch,
                     pred_visibility_batch,
-                    point_selection_mask=selected_point_mask,
+                    point_selection_weights=slot_route_weights,
+                    pair_weight_mode=pair_weight_mode,
                 )
                 branch_feature = branch_feature + cross_motion_feat * branch_mask_float
 
@@ -827,7 +830,7 @@ class Pointformer(nn.Module):
                 branch_features.append(repeated_feature)
                 branch_masks.append(repeated_mask.unsqueeze(0))
                 branch_point_weights.append(repeated_weights.unsqueeze(0))
-                branch_class_indices.append(sample_branch_class_indices[branch_idx])
+                branch_class_indices.append(int(sample_positive_labels[branch_idx].item()))
                 branch_sample_indices.append(sample_idx)
 
         if not branch_features:

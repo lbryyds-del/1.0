@@ -20,6 +20,12 @@ FEW_SHOT:
     # Deprecated: kept only for backward-compatible launch overrides.
     TAU: 0.07
     PROMPT_BANK_PATH: data/sav/clip_label_prompt_bank.json
+    # Debug only point/track-to-text similarity without changing hard assignment.
+    DEBUG: True
+    DEBUG_TOP_K: 3
+    DEBUG_MAX_POINTS: 8
+    DEBUG_LOG_EVERY: 1
+    DEBUG_NEAR_MARGIN: 0.02
 
 POINT_INFO:
   NAME: cotracker3_bip_fr_32_feat_dinotxt_vitl14reg4_fps_10

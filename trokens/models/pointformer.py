@@ -2,6 +2,7 @@
 import os
 import sys
 import json
+import time
 from functools import partial
 from collections import OrderedDict
 from pathlib import Path
@@ -19,6 +20,7 @@ from trokens.models.branches.motion_blocks import (
     HODMotionModule
 )
 from trokens.datasets.hod import get_orientation_hist
+import trokens.utils.distributed as du
 from .build import MODEL_REGISTRY
 
 # pylint: disable=unused-argument,redefined-builtin
@@ -86,6 +88,11 @@ class Pointformer(nn.Module):
             and self.feat_extractor_type in ("clip_vit_b16", "dinotxt_vitl14_reg4")
             and self.text_cluster_cfg.ENABLE
             and not cfg.MODEL.APPEARANCE_MODULE_DISABLE
+        )
+        self._text_cluster_debug_calls = 0
+        self.text_cluster_debug_log_path = os.path.join(
+            str(getattr(cfg, "OUTPUT_DIR", "") or "."),
+            "text_cluster_similarity_debug.log",
         )
         self.num_patches = (224 // self.patch_size) ** 2
         if cfg.POINT_INFO.ENABLE:
@@ -230,6 +237,9 @@ class Pointformer(nn.Module):
                     self.text_cluster_cfg.PROMPT_BANK_PATH
                 )
                 prompt_embeddings = self._load_prompt_bank_embeddings(prompt_bank_path)
+                self.text_cluster_debug_labels = self._load_prompt_debug_labels(
+                    prompt_bank_path
+                )
                 self.register_buffer(
                     "text_cluster_prompt_embeddings",
                     prompt_embeddings,
@@ -244,6 +254,9 @@ class Pointformer(nn.Module):
                     self.text_cluster_cfg.PROMPT_BANK_PATH
                 )
                 prompt_embeddings = self._load_prompt_bank_embeddings(prompt_bank_path)
+                self.text_cluster_debug_labels = self._load_prompt_debug_labels(
+                    prompt_bank_path
+                )
                 self.register_buffer(
                     "text_cluster_prompt_embeddings",
                     prompt_embeddings,
@@ -345,6 +358,15 @@ class Pointformer(nn.Module):
         """Load the class prompt bank for text-conditioned cluster selection."""
         with open(prompt_bank_path, "r", encoding="utf-8") as handle:
             return json.load(handle)
+
+    def _load_prompt_debug_labels(self, prompt_bank_path):
+        """Load a short human-readable text label for routing debug logs."""
+        prompt_bank = self._load_prompt_bank(prompt_bank_path)
+        debug_labels = []
+        for class_id in range(self.num_classes):
+            prompts = prompt_bank.get(str(class_id)) or []
+            debug_labels.append(str(prompts[0]) if prompts else f"class_{class_id}")
+        return debug_labels
 
     def _load_prompt_bank_embeddings(self, prompt_bank_path):
         """Load and encode the prompt bank into the active text-visual space."""
@@ -649,6 +671,187 @@ class Pointformer(nn.Module):
         point_repr = point_feature_sum / point_weight_sum.clamp_min(1.0).unsqueeze(-1)
         return F.normalize(point_repr, dim=-1)
 
+    def _should_log_text_cluster_similarity_debug(self):
+        """Return True when this forward should emit text-similarity debug logs."""
+        if not getattr(self.text_cluster_cfg, "DEBUG", False):
+            return False
+        self._text_cluster_debug_calls += 1
+        log_every = max(int(getattr(
+            self.text_cluster_cfg, "DEBUG_LOG_EVERY", 100
+        )), 1)
+        return (
+            du.is_root_proc()
+            and (
+                self._text_cluster_debug_calls == 1
+                or self._text_cluster_debug_calls % log_every == 0
+            )
+        )
+
+    def _metadata_debug_value(self, metadata, key, sample_idx):
+        """Read a per-sample metadata value for debug logs."""
+        if key not in metadata:
+            return None
+        value = metadata[key]
+        if isinstance(value, (list, tuple)):
+            return value[sample_idx]
+        if torch.is_tensor(value):
+            item = value[sample_idx]
+            if item.numel() == 1:
+                return item.item()
+            return item.detach().cpu().tolist()
+        return value
+
+    def _format_text_cluster_label(self, class_id):
+        """Format one global class id for text-routing debug logs."""
+        label = None
+        debug_labels = getattr(self, "text_cluster_debug_labels", None)
+        if debug_labels is not None and 0 <= class_id < len(debug_labels):
+            label = str(debug_labels[class_id]).replace("\n", " ")
+        if label:
+            max_chars = 48
+            if len(label) > max_chars:
+                label = label[:max_chars - 3] + "..."
+            return f"g{class_id}:{label}"
+        return f"g{class_id}"
+
+    def _write_text_cluster_similarity_debug(self, lines):
+        """Append text-similarity debug lines to a separate log file."""
+        if not lines:
+            return
+        log_path = Path(self.text_cluster_debug_log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(f"[{timestamp}] {line}\n")
+
+    def _log_text_cluster_similarity_debug(
+        self,
+        metadata,
+        sample_idx,
+        scores,
+        sample_positive_labels,
+        global_class_indices,
+        present_points,
+        present_group_ids,
+        sample_point_indices,
+    ):
+        """Log top-k point-to-text similarities before hard routing."""
+        if scores.numel() == 0:
+            return
+        scores = scores.detach().float()
+        num_points, num_classes = scores.shape
+        if num_points == 0 or num_classes == 0:
+            return
+
+        top_k = min(max(int(getattr(
+            self.text_cluster_cfg, "DEBUG_TOP_K", 3
+        )), 1), num_classes)
+        max_points = max(int(getattr(
+            self.text_cluster_cfg, "DEBUG_MAX_POINTS", 8
+        )), 0)
+        near_margin = float(getattr(
+            self.text_cluster_cfg, "DEBUG_NEAR_MARGIN", 0.02
+        ))
+
+        top_scores, top_local_indices = torch.topk(scores, k=top_k, dim=1)
+        best_scores = top_scores[:, 0]
+        if top_k > 1:
+            margins = best_scores - top_scores[:, 1]
+        else:
+            margins = torch.full_like(best_scores, float("nan"))
+        near_mask = (best_scores.unsqueeze(1) - scores) <= near_margin
+        near_counts = near_mask.sum(dim=1)
+        shared_points = near_counts > 1
+        shared_count = int(shared_points.sum().item())
+        shared_ratio = shared_count / max(num_points, 1)
+
+        video_name = self._metadata_debug_value(metadata, "video_name", sample_idx)
+        episode_ids = sample_positive_labels.detach().cpu().tolist()
+        global_ids = global_class_indices.detach().cpu().tolist()
+        episode_text = ", ".join(
+            f"e{int(episode_id)}={self._format_text_cluster_label(int(global_id))}"
+            for episode_id, global_id in zip(episode_ids, global_ids)
+        )
+        margin_text = "n/a"
+        if top_k > 1:
+            margin_text = (
+                f"mean={float(margins.mean().item()):.4f}, "
+                f"min={float(margins.min().item()):.4f}"
+            )
+
+        debug_lines = []
+        debug_lines.append(
+            "[TEXT_CLUSTER_SIM_DEBUG] call=%s sample=%s video=%s points=%s "
+            "classes=[%s] top_k=%s near_margin=%.4f shared_points=%s/%s "
+            "(%.2f%%) margin=%s"
+            % (
+                self._text_cluster_debug_calls,
+                sample_idx,
+                video_name,
+                num_points,
+                episode_text,
+                top_k,
+                near_margin,
+                shared_count,
+                num_points,
+                shared_ratio * 100.0,
+                margin_text,
+            )
+        )
+
+        if max_points == 0:
+            self._write_text_cluster_similarity_debug(debug_lines)
+            return
+
+        present_positions = torch.nonzero(present_points, as_tuple=False).flatten()
+        present_point_indices = sample_point_indices[present_points]
+        if shared_points.any():
+            candidate_indices = torch.nonzero(shared_points, as_tuple=False).flatten()
+            if top_k > 1:
+                order = candidate_indices[torch.argsort(margins[candidate_indices])]
+            else:
+                order = candidate_indices
+        elif top_k > 1:
+            order = torch.argsort(margins)
+        else:
+            order = torch.arange(num_points, device=scores.device)
+        order = order[:max_points]
+
+        top_scores_cpu = top_scores.detach().cpu()
+        top_local_cpu = top_local_indices.detach().cpu()
+        near_counts_cpu = near_counts.detach().cpu()
+        margins_cpu = margins.detach().cpu()
+        present_positions_cpu = present_positions.detach().cpu()
+        present_point_indices_cpu = present_point_indices.detach().cpu()
+        present_group_ids_cpu = present_group_ids.detach().cpu()
+
+        for row_tensor in order.detach().cpu().tolist():
+            row_idx = int(row_tensor)
+            entries = []
+            for rank in range(top_k):
+                local_idx = int(top_local_cpu[row_idx, rank].item())
+                global_id = int(global_ids[local_idx])
+                episode_id = int(episode_ids[local_idx])
+                score = float(top_scores_cpu[row_idx, rank].item())
+                entries.append(
+                    f"e{episode_id}/{self._format_text_cluster_label(global_id)}:{score:.4f}"
+                )
+            margin_value = float(margins_cpu[row_idx].item())
+            debug_lines.append(
+                "[TEXT_CLUSTER_SIM_DEBUG] point_pos=%s orig_point=%s group=%s "
+                "near_count=%s margin=%.4f top=[%s]"
+                % (
+                    int(present_positions_cpu[row_idx].item()),
+                    int(present_point_indices_cpu[row_idx].item()),
+                    int(present_group_ids_cpu[row_idx].item()),
+                    int(near_counts_cpu[row_idx].item()),
+                    margin_value,
+                    "; ".join(entries),
+                )
+            )
+        self._write_text_cluster_similarity_debug(debug_lines)
+
     def _repeat_selected_points(self, branch_feature, branch_mask, point_weights):
         """Pad a selected branch back to the configured point count using repeated valid points."""
         points_to_sample = self.cfg.POINT_INFO.NUM_POINTS_TO_SAMPLE
@@ -700,6 +903,7 @@ class Pointformer(nn.Module):
         branch_class_indices = []
         branch_sample_indices = []
         support_indices = torch.nonzero(support_mask, as_tuple=False).flatten()
+        log_text_cluster_debug = self._should_log_text_cluster_similarity_debug()
         for sample_idx in support_indices.tolist():
             sample_positive_labels = torch.nonzero(
                 episode_positive_labels[sample_idx], as_tuple=False
@@ -747,6 +951,17 @@ class Pointformer(nn.Module):
                 return_counts=True,
             )
             present_group_ids = point_group_inverse[present_points]
+            if log_text_cluster_debug:
+                self._log_text_cluster_similarity_debug(
+                    metadata,
+                    sample_idx,
+                    scores,
+                    sample_positive_labels,
+                    global_class_indices,
+                    present_points,
+                    present_group_ids,
+                    sample_point_indices,
+                )
             routed_labels = torch.unique(routed_class_indices, sorted=True)
 
             sample_selected_point_masks = []

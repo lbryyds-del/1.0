@@ -7,6 +7,21 @@ from sklearn.metrics import average_precision_score
 import trokens.utils.distributed as du
 
 
+def use_instance_support_matching(cfg):
+    """Return True when support videos should not be averaged before matching."""
+    return cfg.FEW_SHOT.PATCH_TOKENS_AGG == "temporal"
+
+
+def _episode_token_masks(metadata, device):
+    """Return point-token masks aligned with patch tokens, when available."""
+    token_masks = metadata.get("pred_query_mask")
+    if token_masks is None:
+        token_masks = metadata.get("pred_visibility")
+    if token_masks is None:
+        return None
+    return token_masks.to(device=device).bool()
+
+
 def is_multilabel_episode(cfg, labels, metadata):
     """Return True for multi-label episode batches."""
     episode_class_ids = metadata.get("episode_class_ids")
@@ -43,7 +58,7 @@ def multilabel_classification_loss(preds, labels, cfg, loss_fun):
     return loss_fun(preds, labels)
 
 
-def support_query_split_multilabel(preds, labels, metadata):
+def support_query_split_multilabel(preds, labels, metadata, cfg=None):
     """Split multi-label episode tokens and build one prototype per episode class."""
     device = preds.device
     sample_info = np.array(metadata["sample_type"])
@@ -58,37 +73,86 @@ def support_query_split_multilabel(preds, labels, metadata):
     support_batch_labels = batch_labels[support_condition]
     query_preds = preds[query_condition]
     query_batch_labels = batch_labels[query_condition]
+    token_masks = _episode_token_masks(metadata, device)
+    support_token_masks = None
+    query_token_masks = None
+    if token_masks is not None:
+        support_token_masks = token_masks[support_condition]
+        query_token_masks = token_masks[query_condition]
 
-    support_to_take = []
-    zero_proto = torch.zeros_like(support_preds[:1])
-    for class_idx in range(support_batch_labels.shape[1]):
-        class_condition = support_batch_labels[:, class_idx] > 0.5
-        if class_condition.any():
-            support_to_take.append(
-                support_preds[class_condition].mean(dim=0, keepdim=True)
-            )
-        else:
-            support_to_take.append(zero_proto)
+    if cfg is not None and use_instance_support_matching(cfg):
+        support_to_take = support_preds
+        support_labels_to_take = support_batch_labels
+        support_masks_to_take = support_token_masks
+    else:
+        support_to_take = []
+        support_masks_to_take = [] if support_token_masks is not None else None
+        zero_proto = torch.zeros_like(support_preds[:1])
+        zero_mask = (
+            torch.zeros_like(support_token_masks[:1])
+            if support_token_masks is not None
+            else None
+        )
+        for class_idx in range(support_batch_labels.shape[1]):
+            class_condition = support_batch_labels[:, class_idx] > 0.5
+            if class_condition.any():
+                support_to_take.append(
+                    support_preds[class_condition].mean(dim=0, keepdim=True)
+                )
+                if support_masks_to_take is not None:
+                    support_masks_to_take.append(
+                        support_token_masks[class_condition].any(
+                            dim=0,
+                            keepdim=True,
+                        )
+                    )
+            else:
+                support_to_take.append(zero_proto)
+                if support_masks_to_take is not None:
+                    support_masks_to_take.append(zero_mask)
+        support_to_take = torch.cat(support_to_take, dim=0)
+        support_labels_to_take = torch.eye(
+            support_batch_labels.shape[1], device=device
+        )
+        if support_masks_to_take is not None:
+            support_masks_to_take = torch.cat(support_masks_to_take, dim=0)
 
     return {
         "query_labels": labels[query_condition],
         "query_batch_labels": query_batch_labels,
         "support_labels": episode_class_ids,
-        "support_batch_labels": torch.eye(
-            support_batch_labels.shape[1], device=device
-        ),
-        "support_preds": torch.cat(support_to_take, dim=0),
+        "support_batch_labels": support_labels_to_take,
+        "support_preds": support_to_take,
         "query_preds": query_preds,
+        "support_token_masks": support_masks_to_take,
+        "query_token_masks": query_token_masks,
         "episode_class_ids": episode_class_ids,
         "query_condition": query_condition,
     }
 
 
-def support_query_split_multilabel_conditioned(base_split, few_shot_aux):
+def support_query_split_multilabel_conditioned(base_split, few_shot_aux, cfg=None):
     """Replace support prototypes with text-conditioned support branches."""
     support_preds = base_split["support_preds"]
     branch_tokens = few_shot_aux["support_conditioned_patch_tokens"]
     branch_class_indices = few_shot_aux["support_branch_class_indices"].long()
+    if cfg is not None and use_instance_support_matching(cfg):
+        num_episode_classes = base_split["query_batch_labels"].shape[1]
+        branch_labels = torch.zeros(
+            branch_tokens.shape[0],
+            num_episode_classes,
+            device=branch_tokens.device,
+            dtype=base_split["query_batch_labels"].dtype,
+        )
+        branch_labels.scatter_(1, branch_class_indices.view(-1, 1), 1.0)
+        return {
+            **base_split,
+            "support_preds": branch_tokens,
+            "support_batch_labels": branch_labels,
+            "support_token_masks": few_shot_aux.get(
+                "support_conditioned_patch_masks"
+            ),
+        }
 
     conditioned_support = []
     num_episode_classes = support_preds.shape[0]
@@ -104,6 +168,18 @@ def support_query_split_multilabel_conditioned(base_split, few_shot_aux):
         **base_split,
         "support_preds": torch.cat(conditioned_support, dim=0),
     }
+
+
+def aggregate_multilabel_support_logits(instance_logits, support_batch_labels):
+    """Aggregate query-to-support logits into query-to-episode-class logits."""
+    support_batch_labels = support_batch_labels.to(
+        device=instance_logits.device,
+        dtype=instance_logits.dtype,
+    )
+    class_counts = support_batch_labels.sum(dim=0).clamp_min(1.0)
+    class_logits = torch.matmul(instance_logits, support_batch_labels)
+    class_logits = class_logits / class_counts.unsqueeze(0)
+    return torch.nan_to_num(class_logits, nan=0.0, posinf=30.0, neginf=-30.0)
 
 
 def few_shot_aux_has_support_tokens(few_shot_aux):

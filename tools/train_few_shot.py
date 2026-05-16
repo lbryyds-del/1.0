@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from fvcore.common.config import CfgNode
 from few_shot_multilabel import (
+    aggregate_multilabel_support_logits,
     compute_base_novel_hm,
     empty_ap_storage,
     episode_labels_from_global,
@@ -114,7 +115,24 @@ def count_parameters(model):
 
 
 # pylint: disable=line-too-long
-def process_patch_tokens(cfg, support_tokens, query_tokens):
+def _masked_temporal_mean(tokens, token_masks=None):
+    """Average temporal token tracks over valid frames."""
+    if token_masks is None:
+        return tokens.mean(dim=1)
+    token_masks = token_masks.to(device=tokens.device).bool()
+    weights = token_masks.unsqueeze(-1).to(tokens.dtype)
+    denom = weights.sum(dim=1).clamp_min(1.0)
+    pooled = (tokens * weights).sum(dim=1) / denom
+    return torch.nan_to_num(pooled, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def process_patch_tokens(
+    cfg,
+    support_tokens,
+    query_tokens,
+    support_masks=None,
+    query_masks=None,
+):
     """
     Process the patch tokens for few shot learning.
     Ref: https://github.com/alibaba-mmai-research/MoLo/blob/f7f73b6dd8cba446b414b1c47652ab26033bc88e/models/base/few_shot.py#L2552
@@ -131,10 +149,20 @@ def process_patch_tokens(cfg, support_tokens, query_tokens):
 
     num_supports = support_tokens.shape[0]
     num_querries = query_tokens.shape[0]
+    support_token_valid = None
+    query_token_valid = None
     if not cfg.MODEL.USE_EXTRA_ENCODER:
         if cfg.FEW_SHOT.PATCH_TOKENS_AGG == 'temporal':
-            support_tokens = support_tokens.mean(dim=1)
-            query_tokens = query_tokens.mean(dim=1)
+            if support_masks is not None:
+                support_token_valid = support_masks.to(
+                    device=support_tokens.device
+                ).bool().any(dim=1)
+            if query_masks is not None:
+                query_token_valid = query_masks.to(
+                    device=query_tokens.device
+                ).bool().any(dim=1)
+            support_tokens = _masked_temporal_mean(support_tokens, support_masks)
+            query_tokens = _masked_temporal_mean(query_tokens, query_masks)
         elif cfg.FEW_SHOT.PATCH_TOKENS_AGG == 'spatial':
             support_tokens = support_tokens.mean(dim=2)
             query_tokens = query_tokens.mean(dim=2)
@@ -154,7 +182,44 @@ def process_patch_tokens(cfg, support_tokens, query_tokens):
     dist_rearranged = rearrange(dist_matrix, '(q qt) (s st) -> q s qt st',
                                 q=num_querries, s=num_supports)
     # Take the minimum distance for each query token
-    dist_logits = dist_rearranged.min(3)[0].sum(2) + dist_rearranged.min(2)[0].sum(2)
+    if support_token_valid is not None or query_token_valid is not None:
+        if support_token_valid is None:
+            support_token_valid = torch.ones(
+                num_supports,
+                dist_rearranged.shape[3],
+                device=dist_rearranged.device,
+                dtype=torch.bool,
+            )
+        if query_token_valid is None:
+            query_token_valid = torch.ones(
+                num_querries,
+                dist_rearranged.shape[2],
+                device=dist_rearranged.device,
+                dtype=torch.bool,
+            )
+        valid_pairs = (
+            query_token_valid[:, None, :, None]
+            & support_token_valid[None, :, None, :]
+        )
+        masked_dist = dist_rearranged.masked_fill(~valid_pairs, 1e4)
+        q_to_s_dist = masked_dist.min(3)[0]
+        s_to_q_dist = masked_dist.min(2)[0]
+        query_weights = query_token_valid[:, None, :].to(dist_rearranged.dtype)
+        support_weights = support_token_valid[None, :, :].to(dist_rearranged.dtype)
+        q_to_s_dist = (
+            q_to_s_dist * query_weights
+        ).sum(2) / query_weights.sum(2).clamp_min(1.0)
+        s_to_q_dist = (
+            s_to_q_dist * support_weights
+        ).sum(2) / support_weights.sum(2).clamp_min(1.0)
+        dist_logits = q_to_s_dist + s_to_q_dist
+    else:
+        q_to_s_dist = dist_rearranged.min(3)[0]
+        s_to_q_dist = dist_rearranged.min(2)[0]
+        if cfg.FEW_SHOT.PATCH_TOKENS_AGG in {'temporal', 'no_agg'}:
+            dist_logits = q_to_s_dist.mean(2) + s_to_q_dist.mean(2)
+        else:
+            dist_logits = q_to_s_dist.sum(2) + s_to_q_dist.sum(2)
     if cfg.FEW_SHOT.DIST_NORM == 'max_div':
         max_dist = dist_logits.max(dim=1, keepdim=True)[0]
         dist_logits = dist_logits / max_dist
@@ -343,11 +408,12 @@ def train_epoch(
             loss_dict = {'classfication_loss':classfication_loss}
             if multilabel_episode:
                 base_support_query_dict = support_query_split_multilabel(
-                    patch_tokens, labels, meta)
+                    patch_tokens, labels, meta, cfg)
                 if few_shot_aux_has_support_tokens(few_shot_aux):
                     patch_support_query_dict = support_query_split_multilabel_conditioned(
                         base_support_query_dict,
                         few_shot_aux,
+                        cfg,
                     )
                 else:
                     patch_support_query_dict = base_support_query_dict
@@ -356,8 +422,15 @@ def train_epoch(
             patch_q2s_logits = process_patch_tokens(
                                         cfg,
                                         patch_support_query_dict['support_preds'],
-                                        patch_support_query_dict['query_preds'])
+                                        patch_support_query_dict['query_preds'],
+                                        patch_support_query_dict.get('support_token_masks'),
+                                        patch_support_query_dict.get('query_token_masks'))
             q2s_labels = patch_support_query_dict['query_batch_labels']
+            if multilabel_episode:
+                patch_q2s_logits = aggregate_multilabel_support_logits(
+                    patch_q2s_logits,
+                    patch_support_query_dict['support_batch_labels'],
+                )
             patch_q2s_logits = patch_q2s_logits / cfg.SOLVER.TEMPRATURE
             patch_q2s_logits = torch.nan_to_num(
                 patch_q2s_logits,
@@ -613,11 +686,12 @@ def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, wandb_run=None):
             multilabel_episode = is_multilabel_episode(cfg, labels, meta)
             if multilabel_episode:
                 base_support_query_dict = support_query_split_multilabel(
-                    patch_tokens, labels, meta)
+                    patch_tokens, labels, meta, cfg)
                 if few_shot_aux_has_support_tokens(few_shot_aux):
                     patch_support_query_dict = support_query_split_multilabel_conditioned(
                         base_support_query_dict,
                         few_shot_aux,
+                        cfg,
                     )
                 else:
                     patch_support_query_dict = base_support_query_dict
@@ -626,9 +700,15 @@ def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, wandb_run=None):
             patch_q2s_logits = process_patch_tokens(
                                         cfg,
                                         patch_support_query_dict['support_preds'],
-                                        patch_support_query_dict['query_preds'])
+                                        patch_support_query_dict['query_preds'],
+                                        patch_support_query_dict.get('support_token_masks'),
+                                        patch_support_query_dict.get('query_token_masks'))
             q2s_labels = patch_support_query_dict['query_batch_labels']
             if multilabel_episode:
+                patch_q2s_logits = aggregate_multilabel_support_logits(
+                    patch_q2s_logits,
+                    patch_support_query_dict['support_batch_labels'],
+                )
                 q2s_loss = F.binary_cross_entropy_with_logits(
                     patch_q2s_logits, q2s_labels.float())
                 few_shot_top1_acc = multilabel_top1_accuracy(patch_q2s_logits, q2s_labels)

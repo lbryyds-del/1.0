@@ -857,7 +857,7 @@ class Pointformer(nn.Module):
         }
 
     def _aggregate_weighted_support_tokens(self, feat, point_mask, traj_weights):
-        """Aggregate trajectories per frame with one shared POT trajectory weighting."""
+        """Build label-conditioned support tokens from POT trajectory weights."""
         feat = torch.nan_to_num(feat, nan=0.0, posinf=0.0, neginf=0.0)
         point_mask = point_mask.to(device=feat.device).bool()
         traj_weights = torch.nan_to_num(
@@ -866,6 +866,15 @@ class Pointformer(nn.Module):
             posinf=0.0,
             neginf=0.0,
         ).clamp_min(0.0)
+        if self.cfg.FEW_SHOT.PATCH_TOKENS_AGG == 'temporal':
+            # Keep the trajectory dimension for trajectory-to-trajectory matching.
+            # Scale by N so the average feature magnitude stays close to the
+            # unweighted support tokens while low-POT trajectories are softened.
+            num_points = max(int(feat.shape[1]), 1)
+            traj_scale = traj_weights * num_points
+            proto = feat * traj_scale.view(1, -1, 1)
+            return torch.nan_to_num(proto, nan=0.0, posinf=0.0, neginf=0.0)
+
         frame_weights = point_mask.to(feat.dtype) * traj_weights.unsqueeze(0)
         denom = frame_weights.sum(dim=1, keepdim=True).clamp_min(1e-6)
         proto = (feat * frame_weights.unsqueeze(-1)).sum(dim=1) / denom
@@ -893,6 +902,7 @@ class Pointformer(nn.Module):
 
         branch_tokens = []
         branch_weights = []
+        branch_masks = []
         branch_class_indices = []
         branch_sample_indices = []
         support_indices = torch.nonzero(support_mask, as_tuple=False).flatten()
@@ -944,8 +954,14 @@ class Pointformer(nn.Module):
                     sample_point_mask,
                     traj_weights,
                 )
-                branch_tokens.append(sample_proto.unsqueeze(1))
+                if sample_proto.ndim == 2:
+                    sample_proto = sample_proto.unsqueeze(1)
+                    sample_proto_mask = sample_point_mask.any(dim=1, keepdim=True)
+                else:
+                    sample_proto_mask = sample_point_mask
+                branch_tokens.append(sample_proto)
                 branch_weights.append(traj_weights)
+                branch_masks.append(sample_proto_mask)
                 branch_class_indices.append(positive_label.view(1))
                 branch_sample_indices.append(sample_idx)
 
@@ -959,10 +975,15 @@ class Pointformer(nn.Module):
             posinf=0.0,
             neginf=0.0,
         )
+        support_masks = torch.stack(branch_masks, dim=0).to(
+            device=support_tokens.device,
+            dtype=torch.bool,
+        )
         support_branch_point_weights = torch.stack(branch_weights, dim=0)
         class_indices = torch.cat(branch_class_indices, dim=0)
         return {
             'support_conditioned_patch_tokens': support_tokens,
+            'support_conditioned_patch_masks': support_masks,
             'support_branch_point_weights': support_branch_point_weights.to(
                 device=support_tokens.device,
                 dtype=support_tokens.dtype,

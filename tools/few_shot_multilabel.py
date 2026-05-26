@@ -89,6 +89,17 @@ def support_query_split_multilabel_conditioned(base_split, few_shot_aux):
     support_preds = base_split["support_preds"]
     branch_tokens = few_shot_aux["support_conditioned_patch_tokens"]
     branch_class_indices = few_shot_aux["support_branch_class_indices"].long()
+    branch_masses = few_shot_aux.get("support_branch_transport_masses")
+    if branch_masses is not None:
+        branch_masses = torch.nan_to_num(
+            branch_masses.to(device=branch_tokens.device, dtype=branch_tokens.dtype)
+            .flatten(),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).clamp_min(0.0)
+        if branch_masses.shape[0] != branch_tokens.shape[0]:
+            branch_masses = None
 
     conditioned_support = []
     num_episode_classes = support_preds.shape[0]
@@ -96,7 +107,22 @@ def support_query_split_multilabel_conditioned(base_split, few_shot_aux):
         class_mask = branch_class_indices == class_idx
         if class_mask.any():
             class_tokens = branch_tokens[class_mask]
-            conditioned_support.append(class_tokens.mean(dim=0, keepdim=True))
+            if branch_masses is None:
+                class_proto = class_tokens.mean(dim=0, keepdim=True)
+            else:
+                class_weights = branch_masses[class_mask]
+                weight_sum = class_weights.sum()
+                if float(weight_sum.item()) <= 1e-6:
+                    class_proto = class_tokens.mean(dim=0, keepdim=True)
+                else:
+                    class_weights = class_weights / weight_sum.clamp_min(1e-6)
+                    weight_shape = [class_weights.shape[0]] + [1] * (
+                        class_tokens.ndim - 1
+                    )
+                    class_proto = (
+                        class_tokens * class_weights.view(*weight_shape)
+                    ).sum(dim=0, keepdim=True)
+            conditioned_support.append(class_proto)
         else:
             conditioned_support.append(support_preds[class_idx:class_idx + 1])
 

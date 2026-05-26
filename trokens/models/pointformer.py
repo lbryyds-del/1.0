@@ -725,103 +725,90 @@ class Pointformer(nn.Module):
         normalizer = max(float(np.log(max(support_size, 2))), 1e-6)
         return entropy / entropy.new_tensor(normalizer)
 
-    def _solve_joint_relaxed_transport(
-        self,
-        cost,
-        row_mass,
-        col_cap,
-        force_total_mass=True,
-    ):
-        """Solve a joint relaxed POT problem over positive labels and trajectories."""
+    def _solve_unbalanced_transport(self, cost, row_prior, col_prior):
+        """Solve entropic unbalanced OT with KL-relaxed marginals."""
         route_cfg = self.pot_route_cfg
-        entropic_eps = max(float(route_cfg.ENTROPIC_EPS), 1e-6)
+        eps = max(float(route_cfg.ENTROPIC_EPS), 1e-6)
         max_iters = max(int(route_cfg.MAX_ITERS), 1)
         stop_tol = max(float(route_cfg.STOP_TOL), 0.0)
+        tau_row = max(float(route_cfg.UOT_TAU_ROW), 1e-6)
+        tau_col = max(float(route_cfg.UOT_TAU_COL), 1e-6)
+        alpha = tau_row / (tau_row + eps)
+        beta = tau_col / (tau_col + eps)
 
         cost = torch.nan_to_num(cost.float(), nan=1e4, posinf=1e4, neginf=0.0)
-        row_mass = torch.nan_to_num(
-            row_mass.float(),
+        row_prior = torch.nan_to_num(
+            row_prior.float(),
             nan=0.0,
             posinf=0.0,
             neginf=0.0,
         ).clamp_min(0.0)
-        col_cap = torch.nan_to_num(
-            col_cap.float(),
+        col_prior = torch.nan_to_num(
+            col_prior.float(),
             nan=0.0,
             posinf=0.0,
             neginf=0.0,
         ).clamp_min(0.0)
-        total_mass = row_mass.sum()
-        if cost.numel() == 0 or float(total_mass.item()) <= 0.0:
+        if cost.numel() == 0:
             return cost.new_zeros(cost.shape)
-
-        cap_sum = col_cap.sum()
-        if float(cap_sum.item()) <= 0.0:
+        if float(row_prior.sum().item()) <= 0.0:
             return cost.new_zeros(cost.shape)
-        if force_total_mass and float(cap_sum.item()) < float(total_mass.item()):
-            col_cap = col_cap * (total_mass / cap_sum.clamp_min(1e-12))
+        if float(col_prior.sum().item()) <= 0.0:
+            return cost.new_zeros(cost.shape)
 
         valid_entries = (
             (cost < 1e3)
-            & (row_mass[:, None] > 0.0)
-            & (col_cap[None, :] > 0.0)
+            & (row_prior[:, None] > 0.0)
+            & (col_prior[None, :] > 0.0)
         )
-        row_min = cost.masked_fill(~valid_entries, float("inf")).amin(dim=1)
-        has_valid_row = torch.isfinite(row_min)
-        if not has_valid_row.any():
-            return cost.new_zeros(cost.shape)
-
-        row_min = torch.where(has_valid_row, row_min, torch.zeros_like(row_min))
-        shifted_cost = cost - row_min[:, None]
-        log_kernel = (-shifted_cost / entropic_eps).clamp(min=-80.0, max=0.0)
-        transport = torch.where(
+        log_kernel = (-cost / eps).clamp(min=-80.0, max=0.0)
+        kernel = torch.where(
             valid_entries,
             torch.exp(log_kernel),
             torch.zeros_like(cost),
         )
-        if float(transport.sum().item()) <= 0.0:
+        if float(kernel.sum().item()) <= 0.0:
             return cost.new_zeros(cost.shape)
-        transport = transport * (
-            total_mass / transport.sum().clamp_min(1e-12)
-        )
 
+        u = torch.ones_like(row_prior)
+        v = torch.ones_like(col_prior)
         for _ in range(max_iters):
-            prev_transport = transport
+            prev_u = u
+            prev_v = v
 
-            row_sum = prev_transport.sum(dim=1)
-            row_scale = torch.minimum(
-                row_mass / row_sum.clamp_min(1e-12),
-                torch.ones_like(row_sum),
+            kv = torch.matmul(kernel, v).clamp_min(1e-12)
+            u = torch.where(
+                row_prior > 0.0,
+                (row_prior / kv).pow(alpha),
+                torch.zeros_like(row_prior),
             )
-            transport = row_scale[:, None] * prev_transport
 
-            col_sum = transport.sum(dim=0)
-            col_scale = torch.minimum(
-                col_cap / col_sum.clamp_min(1e-12),
-                torch.ones_like(col_sum),
+            ktu = torch.matmul(kernel.transpose(0, 1), u).clamp_min(1e-12)
+            v = torch.where(
+                col_prior > 0.0,
+                (col_prior / ktu).pow(beta),
+                torch.zeros_like(col_prior),
             )
-            transport = transport * col_scale[None, :]
 
-            if force_total_mass:
-                current_mass = transport.sum()
-                if float(current_mass.item()) > 0.0:
-                    transport = transport * (
-                        total_mass / current_mass.clamp_min(1e-12)
-                    )
-            delta = torch.max(torch.abs(transport - prev_transport))
+            delta = torch.maximum(
+                torch.max(torch.abs(u - prev_u)),
+                torch.max(torch.abs(v - prev_v)),
+            )
             if float(delta.item()) <= stop_tol:
                 break
 
+        transport = u[:, None] * kernel * v[None, :]
+        transport = torch.where(valid_entries, transport, torch.zeros_like(transport))
         return torch.nan_to_num(transport, nan=0.0, posinf=0.0, neginf=0.0)
 
-    def _compute_joint_positive_traj_transport(
+    def _compute_target_conditioned_uot_traj_transport(
         self,
         st_tokens,
         point_mask,
         support_global,
         positive_text,
     ):
-        """Solve positive-label POT over full trajectories, then refine over time."""
+        """ProPOT-style target-conditioned multi-row UOT over trajectories."""
         route_cfg = self.pot_route_cfg
         st_tokens = torch.nan_to_num(st_tokens, nan=0.0, posinf=0.0, neginf=0.0)
         support_global = torch.nan_to_num(
@@ -861,6 +848,7 @@ class Pointformer(nn.Module):
                 "st_transport": st_empty,
                 "affinity": traj_empty,
                 "traj_sim": traj_empty,
+                "transport_mass": st_tokens.new_zeros(num_labels),
             }
 
         st_tokens = F.normalize(st_tokens.float(), dim=-1)
@@ -908,15 +896,6 @@ class Pointformer(nn.Module):
         ).clamp(-1.0, 1.0)
         traj_sim = traj_sim.masked_fill(~valid_traj_mask.unsqueeze(0), -1e4)
 
-        cost = 1.0 - traj_sim
-        cost = cost.masked_fill(~valid_traj_mask.unsqueeze(0), 1e4)
-
-        mu_logits = max(float(route_cfg.MU_LOGIT_SCALE), 1e-6) * torch.matmul(
-            positive_text,
-            support_global,
-        )
-        mu = torch.softmax(mu_logits, dim=0)
-
         affinity_tau = max(float(route_cfg.AFFINITY_TAU), 1e-6)
         affinity = torch.softmax(traj_sim / affinity_tau, dim=-1)
         affinity = affinity * valid_traj_mask.unsqueeze(0).to(affinity.dtype)
@@ -928,28 +907,52 @@ class Pointformer(nn.Module):
             neginf=0.0,
         )
 
-        entropy = self._normalized_distribution_entropy(
-            affinity,
-            valid_count=int(valid_traj_mask.sum().item()),
+        cost_all = (1.0 - traj_sim) / 2.0
+        cost_all = cost_all.masked_fill(~valid_traj_mask.unsqueeze(0), 1e4)
+        base_mass = 1.0 / max(float(num_labels), 1.0)
+        mu_logits = max(float(route_cfg.MU_LOGIT_SCALE), 1e-6) * torch.matmul(
+            positive_text,
+            support_global,
         )
-        rho_min = min(max(float(route_cfg.RHO_MIN), 0.0), 1.0)
-        rho_max = min(max(float(route_cfg.RHO_MAX), rho_min), 1.0)
-        rho = rho_min + (rho_max - rho_min) * entropy
-        row_mass = mu * rho
+        mu = torch.softmax(mu_logits, dim=0)
 
-        nu_shared = affinity.mean(dim=0) * valid_traj_mask.to(affinity.dtype)
-        if float(nu_shared.sum().item()) <= 0.0:
-            nu_shared = valid_traj_mask.to(affinity.dtype)
-        nu_shared = nu_shared / nu_shared.sum().clamp_min(1e-6)
-        kappa = max(float(route_cfg.KAPPA), 1.0)
-        col_cap = kappa * nu_shared
+        uniform_col = valid_traj_mask.to(st_tokens.dtype)
+        uniform_col = uniform_col / uniform_col.sum().clamp_min(1e-12)
+        target_mix = float(getattr(route_cfg, "UOT_TARGET_ROW_MIX", 0.8))
+        uniform_mix = float(getattr(route_cfg, "UOT_UNIFORM_COL_MIX", 0.05))
+        uniform_mix = min(max(uniform_mix, 0.0), 1.0)
 
-        transport = self._solve_joint_relaxed_transport(
-            cost,
-            row_mass,
-            col_cap,
-            force_total_mass=True,
-        )
+        transport_rows = []
+        transport_masses = []
+        for target_idx in range(num_labels):
+            one_hot = torch.zeros_like(mu)
+            one_hot[target_idx] = 1.0
+            row_prior = base_mass * (
+                target_mix * one_hot + (1.0 - target_mix) * mu
+            )
+            row_prior = row_prior.clamp_min(1e-8)
+
+            col_prior = affinity[target_idx] * valid_traj_mask.to(affinity.dtype)
+            if float(col_prior.sum().item()) <= 0.0:
+                col_prior = uniform_col
+            else:
+                col_prior = col_prior / col_prior.sum().clamp_min(1e-12)
+            col_prior = (1.0 - uniform_mix) * col_prior + uniform_mix * uniform_col
+            col_prior = col_prior * valid_traj_mask.to(col_prior.dtype)
+            col_prior = col_prior / col_prior.sum().clamp_min(1e-12)
+            col_prior = base_mass * col_prior
+
+            gamma = self._solve_unbalanced_transport(
+                cost_all,
+                row_prior,
+                col_prior,
+            )
+            target_weight = gamma[target_idx]
+            transport_rows.append(target_weight.unsqueeze(0))
+            transport_masses.append(target_weight.sum().view(1))
+
+        transport = torch.cat(transport_rows, dim=0)
+        transport_mass = torch.cat(transport_masses, dim=0)
         st_transport = transport[:, None, :] * temporal_weights
         st_transport = st_transport * valid_time_mask.to(st_transport.dtype)
         st_transport = torch.nan_to_num(
@@ -964,6 +967,7 @@ class Pointformer(nn.Module):
             "st_transport": st_transport,
             "affinity": affinity,
             "traj_sim": traj_sim,
+            "transport_mass": transport_mass,
         }
 
     def _build_support_text_alignment(self, patch_tokens, metadata):
@@ -1216,6 +1220,55 @@ class Pointformer(nn.Module):
             })
         return tokens
 
+    def _uot_debug_top_st_tokens(
+        self,
+        st_weights,
+        point_mask,
+        traj_weights,
+        temporal_weights,
+        affinity,
+        traj_sim,
+        topk,
+    ):
+        """Return top weighted space-time tokens for one UOT target branch."""
+        if not bool(getattr(self.pot_route_cfg, "DEBUG_SAVE_TOP_TOKENS", True)):
+            return []
+        st_weights = torch.nan_to_num(
+            st_weights.detach().float(),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        point_mask = point_mask.to(device=st_weights.device).bool()
+        flat_weights = rearrange(st_weights, 't n -> (t n)')
+        flat_mask = rearrange(point_mask, 't n -> (t n)')
+        if not flat_mask.any():
+            return []
+
+        masked_weights = flat_weights.masked_fill(~flat_mask, -1.0)
+        topk = min(max(int(topk), 1), int(flat_mask.sum().item()))
+        values, indices = torch.topk(masked_weights, k=topk)
+        num_points = point_mask.shape[1]
+        tokens = []
+        for weight, token_idx in zip(values.detach().cpu().tolist(), indices.detach().cpu().tolist()):
+            if weight < 0.0:
+                continue
+            frame_idx = int(token_idx // num_points)
+            point_idx = int(token_idx % num_points)
+            tokens.append({
+                "token_idx": int(token_idx),
+                "frame": frame_idx,
+                "point": point_idx,
+                "weight": round(float(weight), 6),
+                "traj_weight": self._pot_debug_scalar(traj_weights[point_idx]),
+                "temporal_weight": self._pot_debug_scalar(
+                    temporal_weights[frame_idx, point_idx]
+                ),
+                "affinity": self._pot_debug_scalar(affinity[point_idx]),
+                "traj_sim": self._pot_debug_scalar(traj_sim[point_idx]),
+            })
+        return tokens
+
     def _pot_debug_label_summary(self, D_label):
         """Summarize label-side FGW structure."""
         num_labels = D_label.shape[0] - 1
@@ -1243,7 +1296,7 @@ class Pointformer(nn.Module):
         if getattr(self, "_pot_debug_io_failed", False):
             return
 
-        debug_file = str(getattr(self.pot_route_cfg, "DEBUG_FILE", "pot_fgw_debug.jsonl"))
+        debug_file = str(getattr(self.pot_route_cfg, "DEBUG_FILE", "uot_debug.jsonl"))
         if os.path.isabs(debug_file):
             debug_path = Path(debug_file)
         else:
@@ -1428,439 +1481,6 @@ class Pointformer(nn.Module):
             neginf=0.0,
         )
 
-    def _build_shared_private_cost(
-        self,
-        sim_matrix,
-        sharedness,
-        valid_mask,
-    ):
-        """Construct unary private-label and shared-row transport costs."""
-        route_cfg = self.pot_route_cfg
-        lambda_shared = float(getattr(route_cfg, "LAMBDA_SHARED", 0.5))
-        valid_mask = valid_mask.to(device=sim_matrix.device).bool()
-
-        sim_matrix = torch.nan_to_num(
-            sim_matrix.float(),
-            nan=-1e4,
-            posinf=1.0,
-            neginf=-1e4,
-        )
-        sharedness = torch.nan_to_num(
-            sharedness.to(device=sim_matrix.device).float(),
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        ).clamp(0.0, 1.0)
-
-        private_cost = 1.0 - sim_matrix + lambda_shared * sharedness.unsqueeze(0)
-        shared_cost = 1.0 - sharedness
-        cost = torch.cat([private_cost, shared_cost.unsqueeze(0)], dim=0)
-        cost = torch.where(
-            valid_mask.unsqueeze(0),
-            cost,
-            cost.new_full(cost.shape, 1e4),
-        )
-        return torch.nan_to_num(cost, nan=1e4, posinf=1e4, neginf=0.0)
-
-    def _build_label_structure(self, positive_text):
-        """Build label-side distances for private labels plus one shared row."""
-        route_cfg = self.pot_route_cfg
-        beta_text = float(getattr(route_cfg, "FGW_BETA_TEXT", 0.5))
-        beta_sep = float(getattr(route_cfg, "FGW_BETA_SEP", 0.5))
-        shared_tau = float(getattr(route_cfg, "FGW_SHARED_TAU", 0.5))
-
-        positive_text = torch.nan_to_num(
-            positive_text.float(),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-        num_labels = positive_text.shape[0]
-        label_structure = positive_text.new_zeros(num_labels + 1, num_labels + 1)
-        if num_labels == 0:
-            return label_structure
-
-        text = F.normalize(positive_text, dim=-1)
-        text_sim = torch.matmul(text, text.transpose(0, 1)).clamp(-1.0, 1.0)
-        text_dist = (1.0 - text_sim) / 2.0
-        sep_dist = torch.ones_like(text_dist)
-        sep_dist.fill_diagonal_(0.0)
-        private_dist = beta_text * text_dist + beta_sep * sep_dist
-        private_dist.fill_diagonal_(0.0)
-
-        label_structure[:num_labels, :num_labels] = private_dist
-        label_structure[num_labels, :num_labels] = shared_tau
-        label_structure[:num_labels, num_labels] = shared_tau
-        return torch.nan_to_num(
-            label_structure.clamp(0.0, 1.0),
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-
-    def _build_visual_structure(
-        self,
-        value_flat,
-        flat_mask,
-        pred_tracks,
-        point_mask,
-        S_inter=None,
-        return_debug=False,
-    ):
-        """Build token-side distances from value features and same-frame relations."""
-        del pred_tracks, point_mask
-        route_cfg = self.pot_route_cfg
-        w_feat = float(getattr(route_cfg, "FGW_W_FEAT", 0.6))
-        w_inter = float(getattr(route_cfg, "FGW_W_INTER", 0.4))
-
-        value_flat = torch.nan_to_num(
-            value_flat.float(),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-        flat_mask = flat_mask.to(device=value_flat.device).bool()
-        pair_valid = flat_mask[:, None] & flat_mask[None, :]
-
-        value_norm = F.normalize(value_flat, dim=-1)
-        feat_sim = torch.matmul(value_norm, value_norm.transpose(0, 1)).clamp(-1.0, 1.0)
-        D_feat = ((1.0 - feat_sim) / 2.0).clamp(0.0, 1.0)
-
-        if S_inter is None:
-            R_inter = torch.zeros_like(D_feat)
-            D_inter = torch.full_like(D_feat, 0.5)
-        else:
-            R_inter = torch.nan_to_num(
-                S_inter.to(device=value_flat.device, dtype=D_feat.dtype),
-                nan=0.0,
-                posinf=1.0,
-                neginf=0.0,
-            ).clamp(0.0, 1.0)
-            D_inter = torch.full_like(D_feat, 0.5)
-            D_inter = torch.where(R_inter > 0.0, 1.0 - R_inter, D_inter)
-
-        D_feat = torch.where(pair_valid, D_feat, torch.ones_like(D_feat))
-        D_inter = torch.where(pair_valid, D_inter, torch.ones_like(D_inter))
-        D_feat.fill_diagonal_(0.0)
-        D_inter.fill_diagonal_(0.0)
-
-        D_visual = w_feat * D_feat + w_inter * D_inter
-        D_visual = 0.5 * (D_visual + D_visual.transpose(0, 1))
-        D_visual = torch.where(pair_valid, D_visual, torch.ones_like(D_visual))
-        D_visual.fill_diagonal_(0.0)
-        D_visual = torch.nan_to_num(
-            D_visual.clamp(0.0, 1.0),
-            nan=1.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        if not return_debug:
-            return D_visual
-
-        offdiag_mask = ~torch.eye(
-            D_visual.shape[0],
-            device=D_visual.device,
-            dtype=torch.bool,
-        )
-        pair_valid = pair_valid & offdiag_mask
-        edge_mask = (R_inter > 0.0) & pair_valid
-        debug = {
-            "D_feat": self._pot_debug_masked_summary(D_feat, pair_valid),
-            "D_inter": self._pot_debug_masked_summary(D_inter, pair_valid),
-            "D_visual": self._pot_debug_masked_summary(D_visual, pair_valid),
-            "D_visual_sym_error": self._pot_debug_scalar(
-                torch.abs(D_visual - D_visual.transpose(0, 1)).mean()
-            ),
-            "D_visual_diag_max": self._pot_debug_scalar(torch.diag(D_visual).abs().max()),
-            "S_inter_edge_density": self._pot_debug_scalar(
-                edge_mask.to(D_visual.dtype).sum() / pair_valid.to(D_visual.dtype).sum().clamp_min(1.0)
-            ),
-            "S_inter_edge_mean": (
-                self._pot_debug_scalar(R_inter[edge_mask].mean())
-                if edge_mask.any()
-                else 0.0
-            ),
-        }
-        return D_visual, debug
-
-    def _compute_fgw_cost(self, D_label, D_visual, transport, valid_mask):
-        """Compute the square-loss GW cost induced by the current transport."""
-        D_label = torch.nan_to_num(
-            D_label.to(device=transport.device).float(),
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        D_visual = torch.nan_to_num(
-            D_visual.to(device=transport.device).float(),
-            nan=1.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        transport = torch.nan_to_num(
-            transport.float(),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-        valid_mask = valid_mask.to(device=transport.device).bool()
-
-        row_mass = transport.sum(dim=1)
-        col_mass = transport.sum(dim=0)
-        term1 = torch.matmul(D_label.pow(2), row_mass).unsqueeze(1)
-        term2 = torch.matmul(D_visual.pow(2), col_mass).unsqueeze(0)
-        middle = torch.matmul(torch.matmul(D_label, transport), D_visual.transpose(0, 1))
-        fgw_cost = (term1 + term2 - 2.0 * middle).clamp_min(0.0)
-
-        shared_weight = float(getattr(self.pot_route_cfg, "FGW_SHARED_WEIGHT", 1.0))
-        if shared_weight != 1.0 and fgw_cost.shape[0] > 0:
-            fgw_cost[-1] = shared_weight * fgw_cost[-1]
-        fgw_cost = torch.where(
-            valid_mask.unsqueeze(0),
-            fgw_cost,
-            fgw_cost.new_full(fgw_cost.shape, 1e4),
-        )
-        return torch.nan_to_num(fgw_cost, nan=1e4, posinf=1e4, neginf=0.0)
-
-    def _scale_fgw_cost_for_unary(self, fgw_cost, unary_cost, valid_columns):
-        """Center and scale FGW costs so they can affect the OT solve."""
-        route_cfg = self.pot_route_cfg
-        if not bool(getattr(route_cfg, "FGW_NORMALIZE_COST", True)):
-            return fgw_cost
-
-        cost_scale = max(float(getattr(route_cfg, "FGW_COST_SCALE", 1.0)), 0.0)
-        min_std = max(float(getattr(route_cfg, "FGW_COST_MIN_STD", 1e-6)), 1e-12)
-        valid_columns = valid_columns.to(device=fgw_cost.device).bool()
-        valid_mask = valid_columns.unsqueeze(0).expand_as(fgw_cost)
-
-        fgw_cost = torch.nan_to_num(
-            fgw_cost.float(),
-            nan=1e4,
-            posinf=1e4,
-            neginf=0.0,
-        )
-        unary_cost = torch.nan_to_num(
-            unary_cost.to(device=fgw_cost.device).float(),
-            nan=1e4,
-            posinf=1e4,
-            neginf=0.0,
-        )
-        centered_fgw = torch.zeros_like(fgw_cost)
-
-        for row_idx in range(fgw_cost.shape[0]):
-            row_mask = valid_mask[row_idx] & (fgw_cost[row_idx] < 1e3)
-            if not row_mask.any():
-                continue
-
-            row_fgw = fgw_cost[row_idx, row_mask]
-            row_unary = unary_cost[row_idx, row_mask]
-            fgw_std = row_fgw.std(unbiased=False)
-            unary_std = row_unary.std(unbiased=False)
-            if float(fgw_std.item()) <= min_std:
-                continue
-
-            if float(unary_std.item()) <= min_std:
-                unary_std = row_unary.abs().mean().clamp_min(min_std)
-            normalized = (row_fgw - row_fgw.mean()) / fgw_std.clamp_min(min_std)
-            centered_fgw[row_idx, row_mask] = normalized * unary_std * cost_scale
-
-        centered_fgw = torch.where(
-            valid_mask,
-            centered_fgw,
-            centered_fgw.new_full(centered_fgw.shape, 1e4),
-        )
-        return torch.nan_to_num(centered_fgw, nan=1e4, posinf=1e4, neginf=-1e4)
-
-    def _compute_private_row_mass(self, sim_matrix, valid_mask):
-        """Compute partial row mass for private label rows."""
-        route_cfg = self.pot_route_cfg
-        valid_mask = valid_mask.to(device=sim_matrix.device).bool()
-        num_labels = sim_matrix.shape[0]
-        if num_labels == 0 or not valid_mask.any():
-            return sim_matrix.new_zeros(num_labels)
-
-        tau_mass = max(float(getattr(route_cfg, "MASS_TAU", 0.07)), 1e-6)
-        mass_topk = max(int(getattr(route_cfg, "MASS_TOPK", 16)), 1)
-        theta_mass = float(getattr(route_cfg, "MASS_THETA", 0.2))
-        tau_quality = max(
-            float(getattr(route_cfg, "MASS_TAU_QUALITY", 0.1)),
-            1e-6,
-        )
-        rho_min = min(max(float(getattr(route_cfg, "RHO_MIN", 0.2)), 0.0), 1.0)
-        rho_max = min(max(float(getattr(route_cfg, "RHO_MAX", 0.9)), rho_min), 1.0)
-
-        sim_matrix = torch.nan_to_num(
-            sim_matrix.float(),
-            nan=-1e4,
-            posinf=1.0,
-            neginf=-1e4,
-        )
-        masked_sim = sim_matrix.masked_fill(~valid_mask.unsqueeze(0), -1e4)
-        affinity = torch.softmax(masked_sim / tau_mass, dim=-1)
-        affinity = affinity * valid_mask.unsqueeze(0).to(affinity.dtype)
-        affinity = affinity / affinity.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        entropy = -(affinity.clamp_min(1e-12) * affinity.clamp_min(1e-12).log()).sum(
-            dim=-1
-        )
-
-        num_valid = int(valid_mask.sum().item())
-        entropy_normalizer = max(float(np.log(max(num_valid, 2))), 1e-6)
-        entropy = entropy / entropy.new_tensor(entropy_normalizer)
-        effective_area = torch.exp(
-            entropy * entropy.new_tensor(float(np.log(max(num_valid, 1))))
-        ) / max(float(num_valid), 1.0)
-
-        valid_sim = sim_matrix[:, valid_mask]
-        topk = min(mass_topk, valid_sim.shape[-1])
-        topk_sim = torch.topk(valid_sim, k=topk, dim=-1).values.mean(dim=-1)
-        quality = torch.sigmoid((topk_sim - theta_mass) / tau_quality)
-
-        rho = rho_min + (rho_max - rho_min) * effective_area * quality
-        row_mass = rho / max(float(num_labels), 1.0)
-        return torch.nan_to_num(row_mass, nan=0.0, posinf=0.0, neginf=0.0)
-
-    def _compute_shared_private_column_cap(self, sim_matrix, sharedness, valid_mask):
-        """Compute column capacity that allows shared tokens without favoring private rows."""
-        route_cfg = self.pot_route_cfg
-        valid_mask = valid_mask.to(device=sim_matrix.device).bool()
-        if not valid_mask.any():
-            return sim_matrix.new_zeros(sim_matrix.shape[-1])
-
-        affinity_tau = max(float(getattr(route_cfg, "AFFINITY_TAU", 0.07)), 1e-6)
-        alpha_shared_cap = float(getattr(route_cfg, "ALPHA_SHARED_CAP", 1.0))
-        kappa = max(float(getattr(route_cfg, "KAPPA", 1.5)), 1.0)
-
-        sim_matrix = torch.nan_to_num(
-            sim_matrix.float(),
-            nan=-1e4,
-            posinf=1.0,
-            neginf=-1e4,
-        )
-        masked_sim = sim_matrix.masked_fill(~valid_mask.unsqueeze(0), -1e4)
-        affinity = torch.softmax(masked_sim / affinity_tau, dim=-1)
-        affinity = affinity * valid_mask.unsqueeze(0).to(affinity.dtype)
-        affinity = affinity / affinity.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-
-        max_affinity = affinity.max(dim=0).values
-        sharedness = sharedness.to(device=sim_matrix.device).float().clamp(0.0, 1.0)
-        private_candidate = max_affinity * (1.0 - sharedness)
-        shared_candidate = sharedness
-        nu = private_candidate + alpha_shared_cap * shared_candidate
-        nu = nu * valid_mask.to(nu.dtype)
-        if float(nu.sum().item()) <= 0.0:
-            nu = valid_mask.to(nu.dtype)
-        nu = nu / nu.sum().clamp_min(1e-12)
-        col_cap = kappa * nu
-        return torch.nan_to_num(col_cap, nan=0.0, posinf=0.0, neginf=0.0)
-
-    def _solve_shared_private_fgw_transport(
-        self,
-        unary_cost,
-        row_mass,
-        col_cap,
-        D_label,
-        D_visual,
-        valid_mask,
-        return_debug=False,
-    ):
-        """Solve shared-private partial FGW transport."""
-        route_cfg = self.pot_route_cfg
-        outer_iters = max(int(getattr(route_cfg, "FGW_OUTER_ITERS", 2)), 0)
-        lambda_gw = float(getattr(route_cfg, "FGW_LAMBDA", 0.03))
-        force_total_mass = bool(getattr(route_cfg, "FORCE_TOTAL_MASS", False))
-
-        unary_cost = torch.nan_to_num(
-            unary_cost.float(),
-            nan=1e4,
-            posinf=1e4,
-            neginf=0.0,
-        )
-        transport = self._solve_joint_relaxed_transport(
-            unary_cost,
-            row_mass,
-            col_cap,
-            force_total_mass=force_total_mass,
-        )
-        initial_transport = transport.clone() if return_debug else None
-        debug_iters = []
-        valid_columns = valid_mask.to(device=unary_cost.device).bool()
-        valid_cost_mask = valid_columns.unsqueeze(0).expand_as(unary_cost)
-
-        for outer_idx in range(outer_iters):
-            fgw_cost = self._compute_fgw_cost(
-                D_label,
-                D_visual,
-                transport,
-                valid_mask,
-            )
-            scaled_fgw_cost = self._scale_fgw_cost_for_unary(
-                fgw_cost,
-                unary_cost,
-                valid_columns,
-            )
-            effective_cost = unary_cost + lambda_gw * scaled_fgw_cost
-            if return_debug:
-                delta_cost = lambda_gw * scaled_fgw_cost
-                debug_iters.append({
-                    "iter": outer_idx,
-                    "fgw_cost": self._pot_debug_masked_summary(
-                        fgw_cost,
-                        valid_cost_mask,
-                    ),
-                    "scaled_fgw_cost": self._pot_debug_masked_summary(
-                        scaled_fgw_cost,
-                        valid_cost_mask,
-                    ),
-                    "effective_delta": self._pot_debug_masked_summary(
-                        delta_cost,
-                        valid_cost_mask,
-                    ),
-                    "transport_sum_before": self._pot_debug_scalar(transport.sum()),
-                })
-            effective_cost = torch.where(
-                valid_columns.unsqueeze(0),
-                effective_cost,
-                effective_cost.new_full(effective_cost.shape, 1e4),
-            )
-            effective_cost = torch.nan_to_num(
-                effective_cost,
-                nan=1e4,
-                posinf=1e4,
-                neginf=0.0,
-            )
-            transport = self._solve_joint_relaxed_transport(
-                effective_cost,
-                row_mass,
-                col_cap,
-                force_total_mass=force_total_mass,
-            )
-            if return_debug:
-                debug_iters[-1]["transport_sum_after"] = self._pot_debug_scalar(
-                    transport.sum()
-                )
-
-        transport = torch.nan_to_num(transport, nan=0.0, posinf=0.0, neginf=0.0)
-        if not return_debug:
-            return transport
-
-        delta = torch.abs(transport - initial_transport)
-        valid_delta = delta[valid_cost_mask] if valid_cost_mask.any() else delta.new_zeros(1)
-        debug = {
-            "outer_iters": outer_iters,
-            "lambda_gw": round(float(lambda_gw), 6),
-            "force_total_mass": bool(force_total_mass),
-            "initial_transport_sum": self._pot_debug_scalar(initial_transport.sum()),
-            "final_transport_sum": self._pot_debug_scalar(transport.sum()),
-            "transport_delta_l1": self._pot_debug_scalar(valid_delta.mean()),
-            "transport_delta_max": self._pot_debug_scalar(valid_delta.max()),
-            "initial_private_row_sum": self._pot_debug_list(initial_transport[:-1].sum(dim=1)),
-            "final_private_row_sum": self._pot_debug_list(transport[:-1].sum(dim=1)),
-            "initial_shared_row_sum": self._pot_debug_scalar(initial_transport[-1].sum()),
-            "final_shared_row_sum": self._pot_debug_scalar(transport[-1].sum()),
-            "iters": debug_iters,
-        }
-        return transport, debug
-
     def _aggregate_weighted_st_support_tokens(self, feat, point_mask, st_weights):
         """Aggregate spatio-temporal token weights into per-frame support prototypes."""
         feat = torch.nan_to_num(feat, nan=0.0, posinf=0.0, neginf=0.0)
@@ -1891,7 +1511,7 @@ class Pointformer(nn.Module):
         )
         return torch.nan_to_num(proto, nan=0.0, posinf=0.0, neginf=0.0)
 
-    def _build_pot_support_prototypes(
+    def _build_uot_support_prototypes(
         self,
         app_tokens,
         intra_tokens,
@@ -1899,7 +1519,7 @@ class Pointformer(nn.Module):
         value_tokens,
         metadata,
     ):
-        """Build support prototypes with trajectory-level POT support routing."""
+        """Build support prototypes with target-conditioned UOT support routing."""
         del app_tokens, intra_tokens, inter_tokens
         support_mask = metadata['support_mask'].bool()
         episode_positive_labels = metadata['episode_positive_labels'].bool()
@@ -1918,9 +1538,16 @@ class Pointformer(nn.Module):
             episode_class_ids,
             value_tokens.dtype,
         )
+        log_uot_debug = self._should_log_pot_debug()
+        debug_topk = max(int(getattr(self.pot_route_cfg, "DEBUG_TOPK", 8)), 1)
+        episode_class_id_list = [
+            int(class_id)
+            for class_id in episode_class_ids.detach().cpu().tolist()
+        ]
 
         branch_tokens = []
         branch_weights = []
+        branch_transport_masses = []
         branch_class_indices = []
         branch_sample_indices = []
         support_indices = torch.nonzero(support_mask, as_tuple=False).flatten()
@@ -1942,7 +1569,7 @@ class Pointformer(nn.Module):
                 0,
                 sample_positive_labels,
             )
-            joint_stats = self._compute_joint_positive_traj_transport(
+            joint_stats = self._compute_target_conditioned_uot_traj_transport(
                 sample_value_tokens,
                 sample_point_mask,
                 support_global,
@@ -1951,12 +1578,17 @@ class Pointformer(nn.Module):
             st_transport = joint_stats["st_transport"]
             temporal_weights = joint_stats["temporal_weights"]
             affinity = joint_stats["affinity"]
+            valid_traj_mask = sample_point_mask.any(dim=0)
+            flat_point_mask = rearrange(sample_point_mask, 't n -> (t n)')
+            sample_debug_branches = []
 
             for branch_idx, positive_label in enumerate(sample_positive_labels):
                 st_weights = st_transport[branch_idx]
                 st_weights = st_weights * sample_point_mask.to(st_weights.dtype)
                 weight_sum = st_weights.sum()
+                used_fallback_weights = False
                 if float(weight_sum.item()) <= 0.0:
+                    used_fallback_weights = True
                     st_weights = (
                         temporal_weights[branch_idx]
                         * affinity[branch_idx].unsqueeze(0)
@@ -1977,8 +1609,123 @@ class Pointformer(nn.Module):
                 )
                 branch_tokens.append(sample_proto.unsqueeze(1))
                 branch_weights.append(st_weights.reshape(-1))
+                branch_transport_masses.append(
+                    joint_stats["transport_mass"][branch_idx].view(1)
+                )
                 branch_class_indices.append(positive_label.view(1))
                 branch_sample_indices.append(sample_idx)
+
+                if log_uot_debug:
+                    local_label = int(positive_label.detach().cpu().item())
+                    global_label = episode_class_id_list[local_label]
+                    label_name = (
+                        self.atomic_label_names[global_label]
+                        if 0 <= global_label < len(self.atomic_label_names)
+                        else str(global_label)
+                    )
+                    target_transport = joint_stats["transport"][branch_idx]
+                    raw_st_transport = joint_stats["st_transport"][branch_idx]
+                    sample_debug_branches.append({
+                        "branch_idx": int(branch_idx),
+                        "local_label": local_label,
+                        "global_label": global_label,
+                        "label_name": label_name,
+                        "used_fallback_weights": bool(used_fallback_weights),
+                        "transport_mass": self._pot_debug_scalar(
+                            joint_stats["transport_mass"][branch_idx]
+                        ),
+                        "transport_row": self._pot_debug_weight_summary(
+                            target_transport,
+                            valid_traj_mask,
+                            debug_topk,
+                        ),
+                        "affinity": self._pot_debug_weight_summary(
+                            affinity[branch_idx],
+                            valid_traj_mask,
+                            debug_topk,
+                        ),
+                        "raw_st_transport": self._pot_debug_weight_summary(
+                            raw_st_transport.reshape(-1),
+                            flat_point_mask,
+                            debug_topk,
+                        ),
+                        "normalized_st_weights": self._pot_debug_weight_summary(
+                            st_weights.reshape(-1),
+                            flat_point_mask,
+                            debug_topk,
+                        ),
+                        "traj_sim": self._pot_debug_masked_summary(
+                            joint_stats["traj_sim"][branch_idx],
+                            valid_traj_mask,
+                        ),
+                        "top_st_tokens": self._uot_debug_top_st_tokens(
+                            st_weights,
+                            sample_point_mask,
+                            target_transport,
+                            temporal_weights[branch_idx],
+                            affinity[branch_idx],
+                            joint_stats["traj_sim"][branch_idx],
+                            debug_topk,
+                        ),
+                    })
+
+            if log_uot_debug and sample_debug_branches:
+                positive_local_labels = [
+                    int(label)
+                    for label in sample_positive_labels.detach().cpu().tolist()
+                ]
+                positive_global_labels = [
+                    episode_class_id_list[label] for label in positive_local_labels
+                ]
+                self._write_pot_debug_record({
+                    "debug_type": "uot_support_sample",
+                    "sample_idx": int(sample_idx),
+                    "episode_class_ids": episode_class_id_list,
+                    "positive_local_labels": positive_local_labels,
+                    "positive_global_labels": positive_global_labels,
+                    "positive_label_names": [
+                        (
+                            self.atomic_label_names[label]
+                            if 0 <= label < len(self.atomic_label_names)
+                            else str(label)
+                        )
+                        for label in positive_global_labels
+                    ],
+                    "num_positive_labels": len(positive_local_labels),
+                    "num_valid_trajectories": int(valid_traj_mask.sum().item()),
+                    "num_valid_st_tokens": int(sample_point_mask.sum().item()),
+                    "route": {
+                        "entropic_eps": self._pot_debug_scalar(
+                            self.pot_route_cfg.ENTROPIC_EPS
+                        ),
+                        "uot_tau_row": self._pot_debug_scalar(
+                            self.pot_route_cfg.UOT_TAU_ROW
+                        ),
+                        "uot_tau_col": self._pot_debug_scalar(
+                            self.pot_route_cfg.UOT_TAU_COL
+                        ),
+                        "uot_target_row_mix": self._pot_debug_scalar(
+                            self.pot_route_cfg.UOT_TARGET_ROW_MIX
+                        ),
+                        "uot_uniform_col_mix": self._pot_debug_scalar(
+                            self.pot_route_cfg.UOT_UNIFORM_COL_MIX
+                        ),
+                        "affinity_tau": self._pot_debug_scalar(
+                            self.pot_route_cfg.AFFINITY_TAU
+                        ),
+                        "temporal_tau": self._pot_debug_scalar(
+                            getattr(
+                                self.pot_route_cfg,
+                                "TEMPORAL_TAU",
+                                self.pot_route_cfg.AFFINITY_TAU,
+                            )
+                        ),
+                        "mu_logit_scale": self._pot_debug_scalar(
+                            self.pot_route_cfg.MU_LOGIT_SCALE
+                        ),
+                    },
+                    "branches": sample_debug_branches,
+                })
 
         if not branch_tokens:
             return None
@@ -1991,10 +1738,18 @@ class Pointformer(nn.Module):
             neginf=0.0,
         )
         support_branch_point_weights = torch.stack(branch_weights, dim=0)
+        support_branch_transport_masses = torch.cat(
+            branch_transport_masses,
+            dim=0,
+        )
         class_indices = torch.cat(branch_class_indices, dim=0)
         aux = {
             'support_conditioned_patch_tokens': support_tokens,
             'support_branch_point_weights': support_branch_point_weights.to(
+                device=support_tokens.device,
+                dtype=support_tokens.dtype,
+            ),
+            'support_branch_transport_masses': support_branch_transport_masses.to(
                 device=support_tokens.device,
                 dtype=support_tokens.dtype,
             ),
@@ -2296,7 +2051,7 @@ class Pointformer(nn.Module):
                 if text_align_aux is not None:
                     few_shot_aux.update(text_align_aux)
             if self.use_pot_support_route:
-                route_aux = self._build_pot_support_prototypes(
+                route_aux = self._build_uot_support_prototypes(
                     app_tokens=app_feat,
                     intra_tokens=intra_feat,
                     inter_tokens=inter_feat,
